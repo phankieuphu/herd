@@ -6,9 +6,9 @@ Run **Claude Code, Codex, Gemini CLI, OpenCode, and Aider** side by side in isol
 
 All state lives in tmux options (`@herd_*`). No database, no background server, no Electron app. Works in any terminal (Ghostty, iTerm2, Alacritty, Warp) and over SSH from your phone.
 
-![herd: sidebar and stage architecture](docs/images/how-it-works.png)
+![herd demo: race agents, approve from Telegram, ship PRs in one key](docs/images/demo.gif)
 
-> **Tip:** Record a 20-second demo GIF of your setup anytime with `vhs docs/demo.tape`.
+> **Video downloads for sharing:** [16:9 HD MP4](docs/images/demo.mp4) · [9:16 Vertical MP4](docs/images/demo-vertical.mp4) · Re-record locally anytime with `vhs docs/demo.tape`.
 
 ---
 
@@ -235,6 +235,8 @@ herd version
 ---
 
 ## How it works
+
+![The herd window: sidebar and stage in the herd session, next to one tmux session per agent](docs/images/how-it-works.png)
 
 - Every agent runs in its own tmux session (`herd-<slug>`).
 - Showing an agent swaps its pane into the stage (`tmux swap-pane`) with a tiny `herd placeholder` holding its home slot — nothing restarts and scrollback is never lost.
