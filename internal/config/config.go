@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -94,13 +95,14 @@ type Defaults struct {
 }
 
 type Push struct {
-	Enabled        bool     `toml:"enabled"`
-	Provider       string   `toml:"provider"` // ntfy | telegram
-	NtfyURL        string   `toml:"ntfy_url"`
-	NtfyToken      string   `toml:"ntfy_token"`
-	TelegramToken  string   `toml:"telegram_token"`
-	TelegramChatID string   `toml:"telegram_chat_id"`
-	AwayAfter      Duration `toml:"away_after"`
+	Enabled             bool     `toml:"enabled"`
+	Provider            string   `toml:"provider"` // ntfy | telegram
+	NtfyURL             string   `toml:"ntfy_url"`
+	NtfyToken           string   `toml:"ntfy_token"`
+	TelegramToken       string   `toml:"telegram_token"`
+	TelegramChatID      string   `toml:"telegram_chat_id"`
+	TelegramInteractive bool     `toml:"telegram_interactive"` // 2-way inline Allow/Deny/Diff buttons
+	AwayAfter           Duration `toml:"away_after"`
 }
 
 type Notify struct {
@@ -111,6 +113,15 @@ type Notify struct {
 	Push    Push     `toml:"push"`
 }
 
+// Autopilot configures rule-based automatic approval/denial of permission prompts.
+// AutoDeny is always evaluated before AutoAllow so dangerous commands are never
+// accidentally approved.
+type Autopilot struct {
+	Enabled   bool     `toml:"enabled"`
+	AutoAllow []string `toml:"auto_allow"`
+	AutoDeny  []string `toml:"auto_deny"`
+}
+
 // Config is the whole settings file.
 type Config struct {
 	Sidebar      Sidebar           `toml:"sidebar"`
@@ -119,6 +130,7 @@ type Config struct {
 	Agents       map[string]Agent  `toml:"agents"`
 	Presets      map[string]Preset `toml:"presets"`
 	Notify       Notify            `toml:"notify"`
+	Autopilot    Autopilot         `toml:"autopilot"`
 }
 
 // BuiltinAgents are the agent kinds herd knows out of the box.
@@ -149,6 +161,42 @@ func BuiltinAgents() map[string]Agent {
 			ApproveKeys: []string{"y"},
 			DenyKeys:    []string{"Escape"},
 		},
+		"gemini": {
+			Command: "gemini",
+			NeedsYou: []string{
+				`Allow execution\?`,
+				`Apply this change\?`,
+				`Do you want to (allow|proceed|run|edit|create)`,
+				`\[y/N\]|\(y/n\)`,
+			},
+			Working:     []string{`esc to cancel`, `Thinking`, `Working`},
+			ApproveKeys: []string{"Enter"},
+			DenyKeys:    []string{"Escape"},
+		},
+		"opencode": {
+			Command: "opencode",
+			NeedsYou: []string{
+				`Permission required`,
+				`Allow\?`,
+				`Approve\b.*\?`,
+				`\[y/N\]|\(y/n\)`,
+			},
+			Working:     []string{`esc to interrupt`, `Thinking`, `Working`},
+			ApproveKeys: []string{"Enter"},
+			DenyKeys:    []string{"Escape"},
+		},
+		"aider": {
+			Command: "aider",
+			NeedsYou: []string{
+				`\(Y\)es/\(N\)o`,
+				`Add .+ to the chat\?`,
+				`Run shell command\?`,
+				`\[y/N\]|\(y/n\)`,
+			},
+			Working:     []string{`Waiting for `, `Streaming`},
+			ApproveKeys: []string{"y", "Enter"},
+			DenyKeys:    []string{"n", "Enter"},
+		},
 		"shell": {Command: ""},
 	}
 }
@@ -165,7 +213,7 @@ func Default() *Config {
 		Presets:  map[string]Preset{},
 		Notify: Notify{
 			Desktop: true, Tmux: true, On: []string{"needs_you", "done"},
-			Push: Push{Provider: "ntfy", AwayAfter: Duration{2 * time.Minute}},
+			Push: Push{Provider: "ntfy", TelegramInteractive: true, AwayAfter: Duration{2 * time.Minute}},
 		},
 	}
 }
@@ -282,6 +330,16 @@ func (c *Config) validate() error {
 	default:
 		return fmt.Errorf("notify.push.provider %q: use ntfy or telegram", c.Notify.Push.Provider)
 	}
+	for _, pat := range c.Autopilot.AutoDeny {
+		if _, err := regexp.Compile(pat); err != nil {
+			return fmt.Errorf("autopilot.auto_deny %q: %w", pat, err)
+		}
+	}
+	for _, pat := range c.Autopilot.AutoAllow {
+		if _, err := regexp.Compile(pat); err != nil {
+			return fmt.Errorf("autopilot.auto_allow %q: %w", pat, err)
+		}
+	}
 	return nil
 }
 
@@ -303,15 +361,18 @@ func Load() (*Config, error) {
 
 // AgentNames lists agent kinds in a stable order: built-ins first.
 func (c *Config) AgentNames() []string {
+	builtins := []string{"claude", "codex", "gemini", "opencode", "aider", "shell"}
+	isBuiltin := map[string]bool{}
 	names := []string{}
-	for _, b := range []string{"claude", "codex", "shell"} {
+	for _, b := range builtins {
+		isBuiltin[b] = true
 		if _, ok := c.Agents[b]; ok {
 			names = append(names, b)
 		}
 	}
 	var extra []string
 	for n := range c.Agents {
-		if n != "claude" && n != "codex" && n != "shell" {
+		if !isBuiltin[n] {
 			extra = append(extra, n)
 		}
 	}
@@ -437,6 +498,7 @@ const Example = `# herd settings. herd reloads this file when it changes.
 # ntfy_url = "https://ntfy.sh/my-secret-topic"
 # telegram_token = ""
 # telegram_chat_id = ""
+# telegram_interactive = true        # inline Allow/Deny/Diff buttons + /status & /msg commands
 # away_after = "2m"                  # only push when no tmux client was active for this long
 
 # Add your own agent. The rules are Go regular expressions matched
@@ -447,6 +509,13 @@ const Example = `# herd settings. herd reloads this file when it changes.
 # needs_you = ["Allow execution\\?"]
 # approve_keys = ["Enter"]
 # deny_keys = ["Escape"]
+
+# Auto-pilot guardrails: automatically approve safe commands and block risky ones.
+# auto_deny always takes precedence over auto_allow.
+# [autopilot]
+# enabled = false
+# auto_allow = ["git (status|diff|log)", "go test", "npm test", "pytest"]
+# auto_deny = ["rm -rf", "git push.*--force", "DROP TABLE"]
 
 # Saved ways to start an agent: press N in the sidebar or run
 # herd new --preset review

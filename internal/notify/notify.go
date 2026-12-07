@@ -4,9 +4,10 @@ package notify
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"html"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
@@ -17,12 +18,16 @@ import (
 	"github.com/phankieuphu/herd/internal/tmux"
 )
 
+// TelegramAPIBase is the Telegram Bot API origin (overridden in tests).
+var TelegramAPIBase = "https://api.telegram.org"
+
 // Event is one notification.
 type Event struct {
-	Title string // agent name
-	Body  string // "needs you", "done"
-	State string // needs_you | done | exited
-	Pane  string // agent pane, for the click action
+	Title   string // agent name
+	Body    string // "needs you", "done"
+	State   string // needs_you | done | exited
+	Pane    string // agent pane, for the click action
+	Preview string // optional last lines of the agent screen
 }
 
 // Desktop shows a desktop notification when a notifier is available.
@@ -106,7 +111,11 @@ func Push(ctx context.Context, p config.Push, ev Event) error {
 		if p.NtfyURL == "" {
 			return fmt.Errorf("notify.push.ntfy_url is empty")
 		}
-		req, err := http.NewRequestWithContext(ctx, "POST", p.NtfyURL, strings.NewReader(ev.Body))
+		body := ev.Body
+		if pv := trimPreview(ev.Preview, 10, 800); pv != "" {
+			body += "\n\n" + pv
+		}
+		req, err := http.NewRequestWithContext(ctx, "POST", p.NtfyURL, strings.NewReader(body))
 		if err != nil {
 			return err
 		}
@@ -125,16 +134,68 @@ func Push(ctx context.Context, p config.Push, ev Event) error {
 		if p.TelegramToken == "" || p.TelegramChatID == "" {
 			return fmt.Errorf("notify.push.telegram_token and telegram_chat_id are required")
 		}
-		form := url.Values{"chat_id": {p.TelegramChatID}, "text": {"herd · " + ev.Title + ": " + ev.Body}}
-		req, err := http.NewRequestWithContext(ctx, "POST",
-			"https://api.telegram.org/bot"+p.TelegramToken+"/sendMessage", bytes.NewBufferString(form.Encode()))
-		if err != nil {
-			return err
-		}
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		return do(req)
+		return sendTelegramNotification(ctx, p, ev)
 	}
 	return fmt.Errorf("unknown push provider %q", p.Provider)
+}
+
+func sendTelegramNotification(ctx context.Context, p config.Push, ev Event) error {
+	var b strings.Builder
+	b.WriteString("<b>herd · " + html.EscapeString(ev.Title) + "</b> — " + html.EscapeString(ev.Body))
+	if pv := trimPreview(ev.Preview, 12, 1200); pv != "" {
+		b.WriteString("\n<pre>" + html.EscapeString(pv) + "</pre>")
+	}
+	payload := map[string]any{
+		"chat_id":    p.TelegramChatID,
+		"text":       b.String(),
+		"parse_mode": "HTML",
+	}
+	if p.TelegramInteractive && ev.Pane != "" {
+		var rows [][]map[string]string
+		if ev.State == "needs_you" {
+			rows = append(rows, []map[string]string{
+				{"text": "✅ Allow", "callback_data": "allow:" + ev.Pane},
+				{"text": "❌ Deny", "callback_data": "deny:" + ev.Pane},
+			})
+		}
+		rows = append(rows, []map[string]string{
+			{"text": "👀 Diff", "callback_data": "diff:" + ev.Pane},
+			{"text": "📸 Screen", "callback_data": "screen:" + ev.Pane},
+		})
+		payload["reply_markup"] = map[string]any{"inline_keyboard": rows}
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST",
+		strings.TrimRight(TelegramAPIBase, "/")+"/bot"+p.TelegramToken+"/sendMessage",
+		bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return do(req)
+}
+
+func trimPreview(s string, maxLines, maxChars int) string {
+	var lines []string
+	for _, l := range strings.Split(s, "\n") {
+		if t := strings.TrimRight(l, " \t\r"); strings.TrimSpace(t) != "" {
+			lines = append(lines, t)
+		}
+	}
+	if len(lines) == 0 {
+		return ""
+	}
+	if len(lines) > maxLines {
+		lines = lines[len(lines)-maxLines:]
+	}
+	out := strings.Join(lines, "\n")
+	if len(out) > maxChars {
+		out = out[len(out)-maxChars:]
+	}
+	return out
 }
 
 func do(req *http.Request) error {

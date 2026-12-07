@@ -14,7 +14,9 @@ import (
 
 	"github.com/phankieuphu/herd/internal/config"
 	"github.com/phankieuphu/herd/internal/core"
+	"github.com/phankieuphu/herd/internal/detect"
 	"github.com/phankieuphu/herd/internal/gitwt"
+	"github.com/phankieuphu/herd/internal/hook"
 	"github.com/phankieuphu/herd/internal/limits"
 	"github.com/phankieuphu/herd/internal/model"
 	"github.com/phankieuphu/herd/internal/notify"
@@ -62,6 +64,7 @@ type Model struct {
 	frame         int
 
 	diffs   map[string]gitwt.Stat
+	usage   map[string]hook.Usage
 	diffAt  time.Time
 	limRd   *limits.Reader
 	limits  []limits.Provider
@@ -76,6 +79,7 @@ type Model struct {
 
 	lastRepair time.Time
 	notified   map[string]time.Time
+	autoActed  map[string]time.Time
 	fetching   bool
 	cwd        string
 	cfgErr     string
@@ -87,7 +91,7 @@ func New(eng *core.Engine, cfg *config.Store) Model {
 	return Model{
 		eng: eng, cfg: cfg, tracker: core.NewTracker(),
 		shown: map[string]model.State{}, screens: map[string]string{},
-		diffs: map[string]gitwt.Stat{}, notified: map[string]time.Time{},
+		diffs: map[string]gitwt.Stat{}, usage: map[string]hook.Usage{}, notified: map[string]time.Time{}, autoActed: map[string]time.Time{},
 		preview: cfg.Get().Sidebar.Preview, cwd: cwd, limRd: &limits.Reader{},
 	}
 }
@@ -103,7 +107,10 @@ type snapMsg struct {
 	err     error
 }
 
-type diffMsg map[string]gitwt.Stat
+type diffMsg struct {
+	diffs map[string]gitwt.Stat
+	usage map[string]hook.Usage
+}
 
 type actionMsg struct {
 	info    string
@@ -189,8 +196,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(cmds...)
 
 	case diffMsg:
-		for k, v := range msg {
+		for k, v := range msg.diffs {
 			m.diffs[k] = v
+		}
+		for k, v := range msg.usage {
+			m.usage[k] = v
 		}
 		return m, nil
 
@@ -270,7 +280,49 @@ func (m *Model) applySnapshot(s *core.Snapshot, screens map[string]string) []tea
 		w := res.Writes
 		cmds = append(cmds, func() tea.Msg { _, _ = eng.T.Batch(w...); return nil })
 	}
-	if n := m.notifications(cfg, s, res.Transitions, now); n != nil {
+
+	// autopilot guardrails: auto-approve safe commands / auto-deny dangerous ones
+	autoHandled := map[string]bool{}
+	if cfg.Autopilot.Enabled {
+		for _, a := range s.Agents() {
+			if a.View != model.NeedsYou || a.Inactive {
+				continue
+			}
+			if now.Sub(m.autoActed[a.ID]) < 4*time.Second {
+				continue
+			}
+			dec, _ := detect.EvaluateAutopilot(cfg.Autopilot, screens[a.ID])
+			if dec == detect.DecisionNone {
+				continue
+			}
+			ac := cfg.Agents[a.Kind]
+			keys, word := ac.ApproveKeys, "allowed"
+			if dec == detect.DecisionDeny {
+				keys, word = ac.DenyKeys, "denied"
+			}
+			if len(keys) == 0 {
+				continue
+			}
+			m.autoActed[a.ID] = now
+			autoHandled[a.ID] = true
+			id, name := a.ID, a.Name()
+			cmds = append(cmds, func() tea.Msg {
+				if err := eng.SendKeys(id, keys); err != nil {
+					return actionMsg{err: err}
+				}
+				return actionMsg{info: "autopilot: " + word + " " + name}
+			})
+		}
+	}
+
+	var notifyTrans []core.Transition
+	for _, t := range res.Transitions {
+		if autoHandled[t.Pane] && t.To == model.NeedsYou {
+			continue
+		}
+		notifyTrans = append(notifyTrans, t)
+	}
+	if n := m.notifications(cfg, s, notifyTrans, now); n != nil {
 		cmds = append(cmds, n)
 	}
 
@@ -302,25 +354,32 @@ func (m *Model) applySnapshot(s *core.Snapshot, screens map[string]string) []tea
 		m.limits, m.limErr = nil, nil
 	}
 
-	// diff stats every 10 seconds
+	// diff stats & transcript cost every 10 seconds
 	if now.Sub(m.diffAt) > 10*time.Second {
 		m.diffAt = now
-		type job struct{ id, dir, base string }
+		type job struct{ id, dir, base, transcript string }
 		var jobs []job
 		for _, a := range s.Agents() {
 			dir := a.Worktree
 			if dir == "" {
 				dir = a.Repo
 			}
-			if dir != "" {
-				jobs = append(jobs, job{a.ID, dir, a.Base})
+			if dir != "" || a.Transcript != "" {
+				jobs = append(jobs, job{a.ID, dir, a.Base, a.Transcript})
 			}
 		}
 		if len(jobs) > 0 {
 			cmds = append(cmds, func() tea.Msg {
-				out := diffMsg{}
+				out := diffMsg{diffs: map[string]gitwt.Stat{}, usage: map[string]hook.Usage{}}
 				for _, j := range jobs {
-					out[j.id] = gitwt.DiffStat(j.dir, j.base)
+					if j.dir != "" {
+						out.diffs[j.id] = gitwt.DiffStat(j.dir, j.base)
+					}
+					if j.transcript != "" {
+						if u := hook.ParseUsageFile(j.transcript); u.OK {
+							out.usage[j.id] = u
+						}
+					}
 				}
 				return out
 			})
@@ -354,7 +413,13 @@ func (m *Model) notifications(cfg *config.Config, s *core.Snapshot, ts []core.Tr
 		if t.To == model.Done && t.From == model.Background {
 			body = "done (background work finished)"
 		}
-		evs = append(evs, notify.Event{Title: t.Title, Body: body, State: state, Pane: t.Pane})
+		evs = append(evs, notify.Event{
+			Title:   t.Title,
+			Body:    body,
+			State:   state,
+			Pane:    t.Pane,
+			Preview: m.screens[t.Pane],
+		})
 	}
 	if len(evs) == 0 {
 		return nil
@@ -657,6 +722,42 @@ func (m Model) key(k tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			base, eng := sel.Base, m.eng
 			return m, m.action(func() (string, string, error) { return "", "", eng.Popup(dir, gitwt.DiffScript(base)) })
+		}
+	case "P":
+		if sel != nil {
+			dir := sel.Worktree
+			if dir == "" {
+				dir = sel.Repo
+			}
+			if dir == "" {
+				m.flash("not a git folder", true)
+				return m, nil
+			}
+			branch, eng := sel.Branch, m.eng
+			return m, m.action(func() (string, string, error) {
+				return "", "", eng.Popup(dir, gitwt.PRScript(branch))
+			})
+		}
+	case "M":
+		if sel != nil {
+			if sel.Worktree == "" || sel.Repo == "" || sel.Branch == "" {
+				m.flash("this agent has no worktree to merge", true)
+				return m, nil
+			}
+			a, eng := *sel, m.eng
+			text := "Merge " + a.Branch + " into main repo, remove worktree and close " + a.Name() + "?"
+			m.dlg = &dialog{kind: dlgConfirm, title: text, onYes: func() tea.Cmd {
+				return m.action(func() (string, string, error) {
+					msg, err := gitwt.MergeWorktree(a.Repo, a.Worktree, a.Branch)
+					if err != nil {
+						return "", "", err
+					}
+					if err := eng.Close(a.ID); err != nil {
+						return msg, "", err
+					}
+					return msg, "", nil
+				})
+			}}
 		}
 	case "D":
 		if sel != nil {

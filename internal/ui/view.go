@@ -151,6 +151,15 @@ func (m Model) topLine() string {
 		if c.Unread > 0 {
 			parts = append(parts, lipgloss.NewStyle().Foreground(cDone).Render(fmt.Sprintf("✓%d", c.Unread)))
 		}
+		var totalCost float64
+		for _, a := range m.snap.Agents() {
+			if u, ok := m.usage[a.ID]; ok && u.OK {
+				totalCost += u.CostUSD
+			}
+		}
+		if totalCost >= 0.01 {
+			parts = append(parts, sDim.Render(fmt.Sprintf("$%.2f", totalCost)))
+		}
 	}
 	return leftRight(left, strings.Join(parts, " ")+" ", m.width)
 }
@@ -218,6 +227,11 @@ func (m Model) renderRow(r row, selected, compact bool, now time.Time) []string 
 	d := sDim.Render(strings.Join(detail, " · "))
 	if ds, ok := m.diffs[a.ID]; ok && ds.OK && (ds.Added > 0 || ds.Deleted > 0) {
 		d += " " + sAdd.Render(fmt.Sprintf("+%d", ds.Added)) + sDim.Render(" ") + sDel.Render(fmt.Sprintf("−%d", ds.Deleted))
+	}
+	if u, ok := m.usage[a.ID]; ok && u.OK {
+		if cost := u.FormatCost(); cost != "" {
+			d += sDim.Render(" · " + cost)
+		}
 	}
 	if compact {
 		if branch != "" {
@@ -509,6 +523,8 @@ var helpKeys = [][2]string{
 	{"z", "set aside (moon)"},
 	{"u", "toggle unread"},
 	{"d", "review diff"},
+	{"P", "push branch & open GitHub PR"},
+	{"M", "merge worktree into main & clean up"},
 	{"D", "remove worktree"},
 	{"x", "close agent"},
 	{"/", "filter"},

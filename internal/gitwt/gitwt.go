@@ -190,6 +190,29 @@ func DiffStat(dir, base string) Stat {
 	return st
 }
 
+// DiffText returns a concise plain-text diff summary + patch for remote viewing (e.g. Telegram).
+func DiffText(dir, base string) (string, error) {
+	if base == "" {
+		base = "HEAD"
+	}
+	stat, err := git(dir, "diff", "--stat", base)
+	if err != nil {
+		return "", err
+	}
+	patch, _ := git(dir, "diff", base)
+	if stat == "" && patch == "" {
+		status, _ := git(dir, "status", "--short")
+		if status != "" {
+			return "Uncommitted files:\n" + status, nil
+		}
+		return "", nil
+	}
+	if patch == "" {
+		return stat, nil
+	}
+	return stat + "\n\n" + patch, nil
+}
+
 // DiffScript is the shell script shown in the review popup.
 func DiffScript(base string) string {
 	if base == "" {

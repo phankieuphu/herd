@@ -18,11 +18,19 @@ func TestDefaults(t *testing.T) {
 	if c.Defaults.Agent != "claude" || !c.Defaults.Worktree {
 		t.Fatalf("defaults %+v", c.Defaults)
 	}
-	if len(c.Agents["claude"].NeedsYou) == 0 || c.Agents["codex"].Command != "codex" {
+	if len(c.Agents["claude"].NeedsYou) == 0 || c.Agents["codex"].Command != "codex" ||
+		c.Agents["gemini"].Command != "gemini" || c.Agents["opencode"].Command != "opencode" || c.Agents["aider"].Command != "aider" {
 		t.Fatal("built-in agents missing")
 	}
-	if got := c.AgentNames(); got[0] != "claude" || got[1] != "codex" || got[2] != "shell" {
-		t.Fatalf("names %v", got)
+	wantNames := []string{"claude", "codex", "gemini", "opencode", "aider", "shell"}
+	got := c.AgentNames()
+	if len(got) != len(wantNames) {
+		t.Fatalf("names %v, want %v", got, wantNames)
+	}
+	for i, w := range wantNames {
+		if got[i] != w {
+			t.Fatalf("names[%d] = %q, want %q (%v)", i, got[i], w, got)
+		}
 	}
 }
 

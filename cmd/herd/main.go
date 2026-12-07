@@ -41,6 +41,7 @@ const usage = `herd — run many coding agents side by side in tmux.
 Usage:
   herd                      open the herd window (start it if needed)
   herd new [flags]          start an agent
+  herd race [flags]         race multiple agents in parallel worktrees on one prompt
   herd ls                   list agents
   herd attach [name]        attach to an agent's own session (good over ssh)
   herd show <name>          show an agent in the herd window
@@ -49,6 +50,7 @@ Usage:
                             short summary for a status bar or scripts
   herd install-hooks        add herd hooks to Claude Code (and Codex)
   herd uninstall-hooks      remove them again
+  herd setup                interactive first-run setup (detect CLIs, install hooks & config)
   herd init-config          write a commented ~/.herd/settings.toml
   herd doctor               check your setup
   herd quit                 close the herd window (agents keep running)
@@ -134,6 +136,8 @@ func run(cmd string, args []string) error {
 		return nil
 	case "new":
 		return cmdNew(eng, args)
+	case "race":
+		return cmdRace(eng, args)
 	case "ls", "list":
 		return cmdList(eng)
 	case "attach", "a":
@@ -157,6 +161,8 @@ func run(cmd string, args []string) error {
 		return cmdInstall(eng, args)
 	case "uninstall-hooks":
 		return cmdUninstall()
+	case "setup":
+		return cmdSetup(eng)
 	case "doctor":
 		return cmdDoctor(eng, cfg.Get())
 	case "quit":
@@ -181,6 +187,7 @@ func up(eng *core.Engine) error {
 	if err := checkTmuxVersion(eng.T); err != nil {
 		return err
 	}
+	maybeFirstRunSetup(eng)
 	main := eng.Main()
 	if !eng.T.HasSession(main) {
 		cols, rows, _ := term.GetSize(os.Stdout.Fd())
@@ -253,6 +260,49 @@ func cmdNew(eng *core.Engine, args []string) error {
 	}
 	if *show && eng.T.HasSession(eng.Main()) {
 		return eng.Show(res.Pane, true)
+	}
+	return nil
+}
+
+func cmdRace(eng *core.Engine, args []string) error {
+	fs := flag.NewFlagSet("race", flag.ContinueOnError)
+	agentsFlag := fs.String("a", "claude,codex", "comma-separated agents to race (e.g. claude,codex,gemini)")
+	dir := fs.String("d", "", "folder to work in (default: current folder)")
+	name := fs.String("n", "", "race name (default: derived from prompt)")
+	prompt := fs.String("p", "", "prompt given to every racing agent")
+	show := fs.Bool("show", false, "show the first agent in the herd window")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	p := strings.TrimSpace(*prompt)
+	if p == "" && fs.NArg() > 0 {
+		p = strings.Join(fs.Args(), " ")
+	}
+	var agents []string
+	for _, a := range strings.Split(*agentsFlag, ",") {
+		if a = strings.TrimSpace(a); a != "" {
+			agents = append(agents, a)
+		}
+	}
+	res, err := eng.Race(core.RaceOpts{
+		Agents: agents,
+		Dir:    *dir,
+		Name:   *name,
+		Prompt: p,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Printf("race %s started (%d agents):\n", res.Group, len(res.Agents))
+	for _, nr := range res.Agents {
+		line := "  • " + strings.TrimPrefix(nr.Session, "herd-") + " (" + nr.Session + ")"
+		if nr.Note != "" {
+			line += " — " + nr.Note
+		}
+		fmt.Println(line)
+	}
+	if *show && len(res.Agents) > 0 && eng.T.HasSession(eng.Main()) {
+		return eng.Show(res.Agents[0].Pane, true)
 	}
 	return nil
 }
